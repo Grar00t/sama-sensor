@@ -1,12 +1,13 @@
 #define _POSIX_C_SOURCE 199309L
 #define _GNU_SOURCE 1
-// sama live_sync v3.1 - C11 live sync, fixed build
-// 48kHz, ring 768 = 16.0ms, FFT 1024 zero-padded, handles variable fc from PortAudio
+// sama live_sync v3.2 - C11 live sync
+// 48kHz, ring 768 = 16.0ms, FFT 1024, magnitude centroid/sfm/peak 20Hz-16kHz, DC removed
 // Colors: Time white, [LIVE_SYS] + label cyan, values yellow, sync_err green <2ms / red >=2ms
 #include <stdio.h>
 #include <math.h>
 #include <time.h>
 #include <string.h>
+#include <stdlib.h>
 #include <portaudio.h>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -57,5 +58,9 @@ static int cb(const void *in, void *out, unsigned long fc, const PaStreamCallbac
   for(unsigned long i=0;i<fc;i++){ ring[ring_pos++]=(float)x[i]; if(ring_pos>=N){ ring_pos=0; analyze(); } }
   return paContinue;
 }
-int main(void){ Pa_Initialize(); PaStream *st; Pa_OpenDefaultStream(&st,1,0,paFloat32,SR,0,cb,NULL); Pa_StartStream(st);
-  printf("sama live_sync v3.1 48kHz ring 768 = 16.0ms colors on - Ctrl+C to stop\n"); fflush(stdout); while(1) Pa_Sleep(1000); return 0; }
+int main(void){
+  const char *home=getenv("HOME"); char wp[512]; snprintf(wp,sizeof(wp),"%s/.cache/sama/weights/sama-weights.bin",home?home:"");
+  FILE *wf=fopen(wp,"rb"); printf("[WEIGHTS] %s\n", wf?"READY":"OFF - handcrafted only"); if(wf) fclose(wf);
+  Pa_Initialize(); PaStream *st; Pa_OpenDefaultStream(&st,1,0,paFloat32,SR,0,cb,NULL); Pa_StartStream(st);
+  printf("sama live_sync v3.2 48kHz ring 768 = 16.0ms colors on - Ctrl+C to stop\n"); fflush(stdout); while(1) Pa_Sleep(1000); return 0;
+}
