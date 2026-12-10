@@ -13,3 +13,8 @@ gcc src/sama.c -o sama -lportaudio -lm
 
 Run:
 ./sama
+
+## live_sync (C)
+src/live_sync.c - C11 live sync, 48kHz 1024 frames = 21.33ms, outputs LIVE_SYS + dt + sync_err + MUSIC/MIXED/NON_MUSIC.
+Build: gcc src/live_sync.c -o live_sync -lportaudio -lm
+Run: ./live_sync
