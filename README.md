@@ -39,3 +39,10 @@ Ring 768 = 16.0ms. Callback fc varies (512/1024), ring collects to 768 then anal
 Metric: dt = wall(now) - wall(prev analysis), sync_err = dt - 16.0ms, jitter = stdev(dt).
 Target: sync_err <2ms, jitter <5ms. Measure: python3 tools/sync_measure.py
 Peak: max magnitude 20Hz-16kHz, DC removed. Centroid/SFM: magnitude, not power.
+
+## Weights (optional, privacy-first)
+Default OFF, no network. To enable after a duration:
+```bash
+WEIGHTS_URL=https://example.com/sama-weights.bin WEIGHTS_SHA256=<pin-from-source> WEIGHTS_AFTER_SEC=86400 ./tools/fetch_weights.sh
+./live_sync 2>/dev/null
+See docs/WEIGHTS.md. Download only, never upload audio, SHA-256 verified.
