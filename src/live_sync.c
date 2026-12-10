@@ -64,7 +64,7 @@ static void analyze(void){
   double geo=exp(gsum/(k_hi-k_lo+1)); double arith=sum/(k_hi-k_lo+1)+eps; double sfm=geo/arith; double crest=rms>1e-9 ? peak/rms : 0;
   const char *label; if(rms<0.02) label="SILENCE_NOISE"; else if(sfm<0.20 && crest<8) label="MUSIC"; else if(sfm>0.55 || crest>25) label="NON_MUSIC"; else label="MIXED";
   const char *mlp_names[3]={"MUSIC","MIXED","NON_MUSIC"};
-  if(mlp_ok){ double conf=0; int mp=mlp_predict(rms,cent,sfm,crest,&conf); if(conf>0.75){ label=mlp_names[mp]; snprintf(mode_str,sizeof(mode_str),"MLP"); } else snprintf(mode_str,sizeof(mode_str),"HAND"); } else snprintf(mode_str,sizeof(mode_str),"HAND");
+  if(mlp_ok){ double conf=0; int mp=mlp_predict(rms,cent,sfm,crest,&conf); if(conf>0.65 && rms>=0.02){ label=mlp_names[mp]; snprintf(mode_str,sizeof(mode_str),"MLP"); } else snprintf(mode_str,sizeof(mode_str),"HAND"); } else snprintf(mode_str,sizeof(mode_str),"HAND");
   const char *bright=cent>4000 ? "HIGH_BRIGHT" : "MID_MELODY";
   const char *sync_c=(sync_err>-2 && sync_err<2) ? C_GREEN : C_RED;
   printf("%s%.2fs %s[LIVE_SYS] %s %s %s rms=%.4f cent-1:%.2fk peak=%.2fk sfm=%.2f crest=%.1f dt=%.1fms %ssync_err=%+.1fms%s mode=%s\n", C_WHITE, el, C_CYAN, label, bright, C_YELLOW, rms, cent/1000.0, peak_f/1000.0, sfm, crest, dt_ms, sync_c, sync_err, C_RESET, mode_str);
