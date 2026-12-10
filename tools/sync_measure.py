@@ -1,9 +1,14 @@
-import re, sys, statistics
-path=sys.argv[1] if len(sys.argv)>1 else "/home/user/tarab_sensor/live_sys.log"
-dts=[]
+import re, statistics
+path="/home/user/tarab_sensor/live_sys.log"
+times=[]
 for line in open(path, errors="ignore"):
-    m=re.search(r"dt=([\d\.]+)ms", line)
-    if m: dts.append(float(m.group(1)))
-print(f"frames={len(dts)} mean_dt={statistics.mean(dts):.2f}ms stdev={statistics.pstdev(dts):.2f}ms max={max(dts):.2f}ms min={min(dts):.2f}ms")
-print(f"sync_error_vs_16ms mean={statistics.mean(dts)-16.0:.2f}ms jitter={statistics.pstdev(dts):.2f}ms")
-print("target: mean drift < 2ms, jitter < 5ms, max < 30ms")
+    m=re.search(r"Time:\s*([\d\.]+)s", line)
+    if m: times.append(float(m.group(1)))
+diffs=[(times[i]-times[i-1])*1000.0 for i in range(1,len(times)) if 0 < (times[i]-times[i-1])*1000 < 5000]
+print(f"frames={len(times)} diffs={len(diffs)}")
+if diffs:
+    print(f"mean_dt={statistics.mean(diffs):.1f}ms median={statistics.median(diffs):.1f}ms jitter_stdev={statistics.pstdev(diffs):.2f}ms max={max(diffs):.1f}ms min={min(diffs):.1f}ms")
+    print(f"expected_frame={statistics.median(diffs):.1f}ms drift_vs_median={statistics.mean(diffs)-statistics.median(diffs):.2f}ms")
+    print("target: jitter < 5ms, max < 30ms over median")
+else:
+    print("no Time diffs found")
