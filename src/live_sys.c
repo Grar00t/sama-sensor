@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -14,6 +15,9 @@
 #define BANDS 16u
 #define FMIN_HZ 50.0
 #define PEAK_MIN_HZ 80.0
+
+static const char TSV_HEADER[] =
+    "run_id\ttime_s\tlabel\trms\tcent_hz\tpeak_hz\tsfm\tcrest\thum50_share\tdt_ms\tsr_hz\n";
 
 static void fft_radix2(double *re, double *im, size_t n) {
     for (size_t i = 1u, j = 0u; i < n; ++i) {
@@ -56,11 +60,27 @@ int main(int argc, char **argv) {
 
     FILE *tsv = NULL;
     if (argc > 2) {
-        tsv = fopen(argv[2], "a");
+        tsv = fopen(argv[2], "a+");
         if (!tsv) { perror(argv[2]); return 1; }
-        if (fseek(tsv, 0L, SEEK_END) == 0 && ftell(tsv) == 0L)
-            fprintf(tsv, "time_s\tlabel\trms\tcent_hz\tpeak_hz\tsfm\tcrest\thum50_share\tdt_ms\n");
+        if (fseek(tsv, 0L, SEEK_END) != 0) { perror(argv[2]); fclose(tsv); return 1; }
+        long tsv_size = ftell(tsv);
+        if (tsv_size < 0L) { perror(argv[2]); fclose(tsv); return 1; }
+        if (tsv_size == 0L) {
+            fputs(TSV_HEADER, tsv);
+        } else {
+            char line[256];
+            rewind(tsv);
+            if (!fgets(line, sizeof(line), tsv) || strcmp(line, TSV_HEADER) != 0) {
+                fprintf(stderr, "%s: refusing to append: header mismatch\n", argv[2]);
+                fclose(tsv);
+                return 1;
+            }
+            if (fseek(tsv, 0L, SEEK_END) != 0) { perror(argv[2]); fclose(tsv); return 1; }
+        }
     }
+    struct timespec run_ts;
+    clock_gettime(CLOCK_REALTIME, &run_ts);
+    long long run_id = (long long)run_ts.tv_sec * 1000000000LL + (long long)run_ts.tv_nsec;
 
     static int16_t raw[FRAME];
     static double re[FRAME], im[FRAME], mag[FRAME / 2u + 1u];
@@ -110,7 +130,7 @@ int main(int argc, char **argv) {
             cent_num += f * mag[k];
             log_sum += log(mag[k] + 1e-12);
             ++sfm_count;
-            if (f >= PEAK_MIN_HZ && (peak_bin == 0u || mag[k] > mag[peak_bin])) peak_bin = k;
+            if (f >= PEAK_MIN_HZ && mag[k] > 0.0 && (peak_bin == 0u || mag[k] > mag[peak_bin])) peak_bin = k;
         }
         double cent = (mag_sum > 0.0) ? cent_num / mag_sum : 0.0;
         double sfm = 0.0;
@@ -153,8 +173,8 @@ int main(int argc, char **argv) {
         fflush(stdout);
 
         if (tsv) {
-            fprintf(tsv, "%.2f\t%s\t%.4f\t%.1f\t%.1f\t%.2f\t%.1f\t%.4f\t%.1f\n",
-                    time_s, label, rms, cent, peak_hz, sfm, crest, hum50, dt_ms);
+            fprintf(tsv, "%lld\t%.2f\t%s\t%.4f\t%.1f\t%.1f\t%.2f\t%.1f\t%.4f\t%.1f\t%ld\n",
+                    run_id, time_s, label, rms, cent, peak_hz, sfm, crest, hum50, dt_ms, sr_long);
             fflush(tsv);
         }
         if (got < FRAME) break;
