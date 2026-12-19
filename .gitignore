@@ -8,3 +8,6 @@ live_sync
 listener_16k
 *.bak.*
 vad_dsp_work/
+trb1_capture
+live_sys_c
+captures/
