@@ -1,184 +1,164 @@
-/* src/live_sys.c - zero-dependency C11 live spectral classifier */
 #define _POSIX_C_SOURCE 199309L
 #include <math.h>
-#include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-static volatile sig_atomic_t g_stop = 0;
-static void on_sig(int sig) { (void)sig; g_stop = 1; }
+#define FRAME 4096u
+#define BANDS 16u
+#define FMIN_HZ 50.0
+#define PEAK_MIN_HZ 80.0
 
-static double now_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-/* Goertzel narrowband RMS for hum checks (50/60/100/120 Hz) */
-static double goertzel_rms(const double *x, size_t n, double sr, double f0) {
-    double k = floor(0.5 + ((double)n * f0) / sr);
-    double w = (2.0 * M_PI * k) / (double)n;
-    double coeff = 2.0 * cos(w);
-    double s0 = 0.0, s1 = 0.0, s2 = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        s0 = x[i] + coeff * s1 - s2;
-        s2 = s1;
-        s1 = s0;
-    }
-    double power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
-    if (power < 0.0) power = 0.0;
-    return sqrt(power) * (2.0 / (double)n) * 0.7071067811865476;
-}
-
-/* In-place radix-2 Cooley-Tukey FFT (power-of-two n) */
 static void fft_radix2(double *re, double *im, size_t n) {
-    for (size_t i = 1, j = 0; i < n; ++i) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
+    for (size_t i = 1u, j = 0u; i < n; ++i) {
+        size_t bit = n >> 1u;
+        for (; (j & bit) != 0u; bit >>= 1u) j ^= bit;
         j ^= bit;
         if (i < j) {
-            double tr = re[i]; re[i] = re[j]; re[j] = tr;
-            double ti = im[i]; im[i] = im[j]; im[j] = ti;
+            double t = re[i]; re[i] = re[j]; re[j] = t;
+            t = im[i]; im[i] = im[j]; im[j] = t;
         }
     }
-    for (size_t len = 2; len <= n; len <<= 1) {
+    for (size_t len = 2u; len <= n; len <<= 1u) {
         double ang = -2.0 * M_PI / (double)len;
-        double wlen_r = cos(ang), wlen_i = sin(ang);
-        for (size_t i = 0; i < n; i += len) {
-            double wr = 1.0, wi = 0.0;
-            for (size_t j = 0; j < len / 2; ++j) {
-                size_t u = i + j, v = i + j + len / 2;
-                double vr = re[v] * wr - im[v] * wi;
-                double vi = re[v] * wi + im[v] * wr;
-                re[v] = re[u] - vr; im[v] = im[u] - vi;
-                re[u] += vr; im[u] += vi;
-                double nwr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = nwr;
+        double wr = cos(ang), wi = sin(ang);
+        for (size_t i = 0u; i < n; i += len) {
+            double cwr = 1.0, cwi = 0.0;
+            for (size_t j = 0u; j < len / 2u; ++j) {
+                size_t a = i + j, b = i + j + len / 2u;
+                double vr = re[b] * cwr - im[b] * cwi;
+                double vi = re[b] * cwi + im[b] * cwr;
+                re[b] = re[a] - vr; im[b] = im[a] - vi;
+                re[a] += vr;       im[a] += vi;
+                double nwr = cwr * wr - cwi * wi;
+                cwi = cwr * wi + cwi * wr;
+                cwr = nwr;
             }
         }
     }
 }
 
-static size_t next_pow2(size_t n) {
-    size_t p = 1;
-    while (p < n && p < (1u << 20)) p <<= 1;
-    return p;
-}
-
 int main(int argc, char **argv) {
-    const char *sr_str = (argc > 1) ? argv[1] : "48000";
-    const char *log_path = (argc > 2) ? argv[2] : "live_events_c.tsv";
-    double sr = atof(sr_str);
-    if (sr <= 0.0) sr = 48000.0;
+    long sr_long = (argc > 1) ? strtol(argv[1], NULL, 10) : 48000L;
+    if (sr_long < 8000L || sr_long > 192000L) {
+        fprintf(stderr, "usage: %s [sample_rate] [tsv_path] < s16le_mono_pcm\n", argv[0]);
+        return 2;
+    }
+    double sr = (double)sr_long;
+    double fmax = sr * 0.475;
+    if (fmax > 12000.0) fmax = 12000.0;
 
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
-
-    FILE *logf = fopen(log_path, "a");
-    if (logf) {
-        fseek(logf, 0, SEEK_END);
-        if (ftell(logf) == 0) {
-            fprintf(logf, "time_s\tlabel\trms\tcent\tpeak\tsfm\tcrest\thum50_share\n");
-        }
+    FILE *tsv = NULL;
+    if (argc > 2) {
+        tsv = fopen(argv[2], "a");
+        if (!tsv) { perror(argv[2]); return 1; }
+        if (fseek(tsv, 0L, SEEK_END) == 0 && ftell(tsv) == 0L)
+            fprintf(tsv, "time_s\tlabel\trms\tcent_hz\tpeak_hz\tsfm\tcrest\thum50_share\tdt_ms\n");
     }
 
-    const size_t cap = 65536u;
-    int16_t *raw = malloc(cap * sizeof(int16_t));
-    if (!raw) return 1;
+    static int16_t raw[FRAME];
+    static double re[FRAME], im[FRAME], mag[FRAME / 2u + 1u];
+    const char *levels[] = {" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+    double time_s = 0.0;
 
-    double t0 = now_sec(), prev = t0;
-    while (!g_stop) {
-        size_t n = fread(raw, sizeof(int16_t), cap, stdin);
-        if (n < 64u) break;
-
-        double now = now_sec();
-        double dt_ms = (now - prev) * 1000.0;
-        prev = now;
-
-        double sum_sq = 0.0, peak_abs = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            double v = (double)raw[i] / 32768.0;
-            sum_sq += v * v;
-            double av = fabs(v);
-            if (av > peak_abs) peak_abs = av;
+    for (;;) {
+        size_t got = 0u;
+        while (got < FRAME) {
+            size_t n = fread(raw + got, sizeof(int16_t), FRAME - got, stdin);
+            if (n == 0u) break;
+            got += n;
         }
-        double rms = sqrt(sum_sq / (double)n);
-        double crest = peak_abs / (rms + 1e-9);
+        if (got < 1024u) break;
 
-        double hum50 = goertzel_rms(NULL, 0, sr, 50.0); /* placeholder guard below */
-        (void)hum50;
-
-        size_t nfft = next_pow2(n);
-        double *re = calloc(nfft, sizeof(double));
-        double *im = calloc(nfft, sizeof(double));
-        double *x = malloc(n * sizeof(double));
-        if (!re || !im || !x) { free(re); free(im); free(x); break; }
-
-        double spec_sum = 1e-9, wspec_sum = 0.0, log_sum = 0.0;
-        double peak_mag = -1.0;
-        size_t peak_bin = 0;
-        size_t half = nfft / 2u;
-
-        for (size_t i = 0; i < n; ++i) {
-            x[i] = (double)raw[i] / 32768.0;
-            double w = 0.5 * (1.0 - cos(2.0 * M_PI * (double)i / (double)(n - 1u)));
-            re[i] = x[i] * w;
+        double sumsq = 0.0, peak_abs = 0.0;
+        for (size_t i = 0u; i < FRAME; ++i) {
+            double x = (i < got) ? (double)raw[i] / 32768.0 : 0.0;
+            if (i < got) {
+                sumsq += x * x;
+                if (fabs(x) > peak_abs) peak_abs = fabs(x);
+            }
+            double win = 0.5 - 0.5 * cos(2.0 * M_PI * (double)i / (double)(FRAME - 1u));
+            re[i] = x * win;
+            im[i] = 0.0;
         }
-        fft_radix2(re, im, nfft);
+        double rms = sqrt(sumsq / (double)got);
+        double crest = (rms > 1e-12) ? peak_abs / rms : 0.0;
 
-        for (size_t k = 0; k <= half; ++k) {
-            double mag = hypot(re[k], im[k]);
-            double freq = (double)k * sr / (double)nfft;
-            spec_sum += mag;
-            wspec_sum += freq * mag;
-            log_sum += log(mag + 1e-9);
-            if (mag > peak_mag) { peak_mag = mag; peak_bin = k; }
+        fft_radix2(re, im, FRAME);
+        double bin_hz = sr / (double)FRAME;
+        size_t kmax = (size_t)(fmax / bin_hz);
+        if (kmax > FRAME / 2u) kmax = FRAME / 2u;
+        for (size_t k = 0u; k <= FRAME / 2u; ++k)
+            mag[k] = sqrt(re[k] * re[k] + im[k] * im[k]);
+
+        double mag_sum = 0.0, cent_num = 0.0, log_sum = 0.0;
+        size_t sfm_count = 0u, peak_bin = 0u;
+        double hum_power = 0.0, total_power = 0.0;
+        for (size_t k = 1u; k <= kmax; ++k) {
+            double f = (double)k * bin_hz;
+            double p = mag[k] * mag[k];
+            if (f >= 20.0) total_power += p;
+            if (f >= 47.0 && f <= 53.0) hum_power += p;
+            if (f < FMIN_HZ) continue;
+            mag_sum += mag[k];
+            cent_num += f * mag[k];
+            log_sum += log(mag[k] + 1e-12);
+            ++sfm_count;
+            if (f >= PEAK_MIN_HZ && (peak_bin == 0u || mag[k] > mag[peak_bin])) peak_bin = k;
         }
+        double cent = (mag_sum > 0.0) ? cent_num / mag_sum : 0.0;
+        double sfm = 0.0;
+        if (sfm_count > 0u && mag_sum > 0.0)
+            sfm = exp(log_sum / (double)sfm_count) / (mag_sum / (double)sfm_count);
+        double hum50 = (total_power > 0.0) ? hum_power / total_power : 0.0;
+        double peak_hz = (double)peak_bin * bin_hz;
 
-        /* Compute 50 Hz Goertzel RMS on x[] */
-        double k50 = floor(0.5 + ((double)n * 50.0) / sr);
-        double w50 = (2.0 * M_PI * k50) / (double)n;
-        double c50 = 2.0 * cos(w50);
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            s0 = x[i] + c50 * s1 - s2; s2 = s1; s1 = s0;
+        const char *label = (rms < 0.008) ? "SILENCE"
+                          : (cent < 1200.0) ? "LOW"
+                          : (cent < 3800.0) ? "MID" : "BRIGHT";
+        time_s += (double)got / sr;
+        double dt_ms = (double)got * 1000.0 / sr;
+
+        printf("Time: %.2fs [LIVE_SYS_C] %-7s rms=%.4f cent=%.2fk peak=%.3fk "
+               "sfm=%.2f crest=%.1f hum50=%.3f dt=%.1fms bands=",
+               time_s, label, rms, cent / 1000.0, peak_hz / 1000.0,
+               sfm, crest, hum50, dt_ms);
+        for (size_t b = 0u; b < BANDS; ++b) {
+            double lo = FMIN_HZ * pow(fmax / FMIN_HZ, (double)b / (double)BANDS);
+            double hi = FMIN_HZ * pow(fmax / FMIN_HZ, (double)(b + 1u) / (double)BANDS);
+            size_t k_lo = (size_t)ceil(lo / bin_hz);
+            size_t k_hi = (size_t)floor(hi / bin_hz);
+            if (k_lo < 1u) k_lo = 1u;
+            if (k_hi < k_lo) k_hi = k_lo;
+            if (k_hi > kmax) k_hi = kmax;
+            double p = 0.0;
+            for (size_t k = k_lo; k <= k_hi; ++k) p += mag[k] * mag[k];
+            double amp = 2.0 * sqrt(p) / (double)FRAME;
+            double db = (amp > 1e-9) ? 20.0 * log10(amp) : -90.0;
+            double t = (db + 70.0) / 50.0;
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+            int lvl = (int)lround(t * 8.0);
+            int r = (t < 0.5) ? (int)lround(510.0 * t) : 255;
+            int g = (t < 0.5) ? 255 : (int)lround(510.0 * (1.0 - t));
+            printf("\033[38;2;%d;%d;40m%s\033[0m", r, g, levels[lvl]);
         }
-        double p50 = fmax(0.0, s1 * s1 + s2 * s2 - c50 * s1 * s2);
-        double hum50_rms = sqrt(p50) * (2.0 / (double)n) * 0.7071067811865476;
-        double hum50_share = (hum50_rms * hum50_rms) / (rms * rms + 1e-24);
-
-        double cent = wspec_sum / spec_sum;
-        double peak_hz = (double)peak_bin * sr / (double)nfft;
-        double geo = exp(log_sum / (double)(half + 1u));
-        double arith = spec_sum / (double)(half + 1u);
-        double sfm = geo / arith;
-
-        const char *label = (rms < 0.015) ? "NOISE"
-            : (hum50_share > 0.35) ? "HUM_50HZ"
-            : (cent > 3800.0) ? "HIGH_BRIGHT" : "MID_MELODY";
-
-        double el = now - t0;
-        printf("Time: %.2fs [LIVE_SYS_C] %s rms=%.4f cent-1:%.2fk peak=%.2fk sfm=%.2f crest=%.1f hum50=%.2f dt=%.1fms\n",
-               el, label, rms, cent / 1000.0, peak_hz / 1000.0, sfm, crest, hum50_share, dt_ms);
+        printf("\n");
         fflush(stdout);
 
-        if (logf) {
-            fprintf(logf, "%.2f\t%s\t%.4f\t%.1f\t%.1f\t%.2f\t%.1f\t%.2f\n",
-                    el, label, rms, cent, peak_hz, sfm, crest, hum50_share);
-            fflush(logf);
+        if (tsv) {
+            fprintf(tsv, "%.2f\t%s\t%.4f\t%.1f\t%.1f\t%.2f\t%.1f\t%.4f\t%.1f\n",
+                    time_s, label, rms, cent, peak_hz, sfm, crest, hum50, dt_ms);
+            fflush(tsv);
         }
-        free(re); free(im); free(x);
+        if (got < FRAME) break;
     }
-
-    free(raw);
-    if (logf) fclose(logf);
+    if (tsv) fclose(tsv);
     return 0;
 }
