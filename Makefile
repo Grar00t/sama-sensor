@@ -3,7 +3,7 @@ CFLAGS=-O2 -std=gnu11 -Wall -D_POSIX_C_SOURCE=199309L -D_GNU_SOURCE
 LISTENER_CFLAGS=-O2 -std=c11 -Wall -Wextra -Werror -Iinclude
 
 .PHONY: all clean
-all: live_sync listener_16k trb1_capture live_sys_c
+all: live_sync listener_16k trb1_capture live_sys_c niyah_live_sync
 
 live_sync: src/live_sync.c
 	$(CC) $(CFLAGS) src/live_sync.c -o live_sync -lportaudio -lm
@@ -18,4 +18,9 @@ live_sys_c: src/live_sys.c
 	$(CC) $(LISTENER_CFLAGS) src/live_sys.c -o live_sys_c -lm
 
 clean:
-	rm -f live_sync listener_16k trb1_capture live_sys_c
+	rm -f live_sync listener_16k trb1_capture live_sys_c niyah_live_sync
+
+NIYAH_INC ?= /home/user/Projects/NATIVE/engine/include
+NIYAH_LIB ?= /home/user/Projects/NATIVE/build/engine/libniyah.a
+niyah_live_sync: src/niyah_live_sync.c include/tarab_udp.h
+	$(CC) $(LISTENER_CFLAGS) -I$(NIYAH_INC) src/niyah_live_sync.c $(NIYAH_LIB) -lm -o $@
