@@ -20,10 +20,8 @@
 
 #define SAMPLE_RATE         16000u
 #define FRAMES_PER_BUFFER   256u
-#define RING_BUFFER_SIZE    16384u
-#define RING_MASK           (RING_BUFFER_SIZE - 1u)
 #define BEAT_THRESHOLD      0.15f
-#define VAD_THRESHOLD       0.035f
+#define VAD_THRESHOLD       0.012f
 #define BEAT_COOLDOWN_MS    150u
 #define COOLDOWN_SAMPLES    ((SAMPLE_RATE * BEAT_COOLDOWN_MS) / 1000u)
 
@@ -48,21 +46,14 @@ typedef struct __attribute__((packed)) {
     uint8_t  data[512];
 } artnet_dmx_packet_t;
 
-typedef struct {
-    float buffer[RING_BUFFER_SIZE];
-    atomic_size_t write_idx;
-    atomic_size_t read_idx;
-    atomic_uint_fast64_t dropped_samples;
-} spsc_ring_t;
-
 static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
-static spsc_ring_t g_ring;
 static niyah_vad_t g_vad;
 static int g_udp_sock = -1;
 static int g_ctrl_sock = -1;
 static int g_use_trb1 = 0;
+static int g_continuous = 0;
 static uint32_t g_trb1_seq = 0u;
 static uint64_t g_sample_pos = 0u;
 static struct sockaddr_in g_artnet_addr;
@@ -75,33 +66,8 @@ static atomic_uint_fast32_t g_theme = (30U << 24) | (210U << 16) | (255U << 8) |
 static atomic_uint_fast64_t g_beats = 0u;
 static atomic_uint_fast64_t g_artnet_pkts = 0u;
 static atomic_uint_fast64_t g_pcm_pkts = 0u;
-
-static size_t ring_push(spsc_ring_t *r, const float *src, size_t n) {
-    size_t w = atomic_load_explicit(&r->write_idx, memory_order_relaxed);
-    size_t rd = atomic_load_explicit(&r->read_idx, memory_order_acquire);
-    size_t avail = RING_BUFFER_SIZE - (w - rd);
-    size_t push_n = (n < avail) ? n : avail;
-    for (size_t i = 0u; i < push_n; ++i) {
-        r->buffer[(w + i) & RING_MASK] = src[i];
-    }
-    atomic_store_explicit(&r->write_idx, w + push_n, memory_order_release);
-    if (n > push_n) {
-        atomic_fetch_add_explicit(&r->dropped_samples, (uint64_t)(n - push_n), memory_order_relaxed);
-    }
-    return push_n;
-}
-
-static size_t ring_pop(spsc_ring_t *r, float *dst, size_t max_n) {
-    size_t rd = atomic_load_explicit(&r->read_idx, memory_order_relaxed);
-    size_t w = atomic_load_explicit(&r->write_idx, memory_order_acquire);
-    size_t avail = w - rd;
-    size_t pop_n = (max_n < avail) ? max_n : avail;
-    for (size_t i = 0u; i < pop_n; ++i) {
-        dst[i] = r->buffer[(rd + i) & RING_MASK];
-    }
-    atomic_store_explicit(&r->read_idx, rd + pop_n, memory_order_release);
-    return pop_n;
-}
+static atomic_uint_fast64_t g_pcm_send_fail = 0u;
+static atomic_uint_fast64_t g_input_overflow = 0u;
 
 static void send_artnet_frame(float intensity) {
     float c = intensity < 0.0f ? 0.0f : (intensity > 1.0f ? 1.0f : intensity);
@@ -125,16 +91,47 @@ static void send_artnet_frame(float intensity) {
     atomic_fetch_add_explicit(&g_artnet_pkts, 1u, memory_order_relaxed);
 }
 
+static void send_pcm_frame(const float *in, size_t n, uint64_t sample_pos) {
+    size_t off = 0u;
+    while (off < n) {
+        size_t chunk = n - off;
+        if (chunk > 1024u) chunk = 1024u;
+        size_t payload_bytes = chunk * sizeof(float);
+        ssize_t sent;
+        size_t expect;
+        if (g_use_trb1) {
+            uint8_t pkt[TUDP_HDR + 4096u];
+            size_t pkt_len = tudp_pack(pkt, 0x4E594831u, g_trb1_seq++,
+                                       sample_pos + (uint64_t)off,
+                                       (const uint8_t *)(in + off), payload_bytes);
+            expect = pkt_len;
+            sent = sendto(g_udp_sock, pkt, pkt_len, MSG_DONTWAIT,
+                          (const struct sockaddr *)&g_whisper_addr, sizeof(g_whisper_addr));
+        } else {
+            expect = payload_bytes;
+            sent = sendto(g_udp_sock, in + off, payload_bytes, MSG_DONTWAIT,
+                          (const struct sockaddr *)&g_whisper_addr, sizeof(g_whisper_addr));
+        }
+        if (sent == (ssize_t)expect) {
+            atomic_fetch_add_explicit(&g_pcm_pkts, 1u, memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&g_pcm_send_fail, 1u, memory_order_relaxed);
+        }
+        off += chunk;
+    }
+}
+
 static int audio_callback(const void *inputBuffer, void *outputBuffer,
                           unsigned long framesPerBuffer,
                           const PaStreamCallbackTimeInfo *timeInfo,
                           PaStreamCallbackFlags statusFlags,
                           void *userData) {
-    (void)outputBuffer; (void)timeInfo; (void)statusFlags; (void)userData;
+    (void)outputBuffer; (void)timeInfo; (void)userData;
     const float *in = (const float *)inputBuffer;
     if (!in) return paContinue;
-
-    (void)ring_push(&g_ring, in, (size_t)framesPerBuffer);
+    if ((statusFlags & paInputOverflow) != 0) {
+        atomic_fetch_add_explicit(&g_input_overflow, 1u, memory_order_relaxed);
+    }
 
     niyah_vad_result_t vr = niyah_vad_process_frame(&g_vad, in, (size_t)framesPerBuffer);
     g_samples_since_beat += (uint64_t)framesPerBuffer;
@@ -154,19 +151,8 @@ static int audio_callback(const void *inputBuffer, void *outputBuffer,
         }
     }
 
-    if (vr.active) {
-        size_t payload_bytes = (size_t)framesPerBuffer * sizeof(float);
-        if (g_use_trb1 && payload_bytes <= 4096u) {
-            uint8_t pkt[TUDP_HDR + 4096u];
-            size_t pkt_len = tudp_pack(pkt, 0x4E594831u, g_trb1_seq++, g_sample_pos,
-                                       (const uint8_t *)in, payload_bytes);
-            (void)sendto(g_udp_sock, pkt, pkt_len, MSG_DONTWAIT,
-                         (const struct sockaddr *)&g_whisper_addr, sizeof(g_whisper_addr));
-        } else {
-            (void)sendto(g_udp_sock, in, payload_bytes, MSG_DONTWAIT,
-                         (const struct sockaddr *)&g_whisper_addr, sizeof(g_whisper_addr));
-        }
-        atomic_fetch_add_explicit(&g_pcm_pkts, 1u, memory_order_relaxed);
+    if (g_continuous || vr.active) {
+        send_pcm_frame(in, (size_t)framesPerBuffer, g_sample_pos);
     }
     g_sample_pos += (uint64_t)framesPerBuffer;
     return paContinue;
@@ -216,7 +202,22 @@ static int init_sockets(void) {
 
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--trb1") == 0) g_use_trb1 = 1;
+        if (strcmp(argv[i], "--trb1") == 0) {
+            g_use_trb1 = 1;
+        } else if (strcmp(argv[i], "--continuous") == 0) {
+            g_continuous = 1;
+        } else if (strcmp(argv[i], "--help") == 0) {
+            printf("Usage: %s [--trb1] [--continuous]\n", argv[0]);
+            printf("  --continuous requires --trb1; bridge must own VAD segmentation\n");
+            return 0;
+        } else {
+            fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (g_continuous && !g_use_trb1) {
+        fprintf(stderr, "--continuous requires --trb1\n");
+        return 2;
     }
     float vad_th = VAD_THRESHOLD;
     const char *env_vad = getenv("NIYAH_VAD_THRESHOLD");
@@ -228,6 +229,9 @@ int main(int argc, char **argv) {
     vcfg.min_open_rms = vad_th;
     vcfg.min_close_rms = vad_th * 0.5f;
     niyah_vad_init(&g_vad, &vcfg);
+    printf("listener mode=%s trb1=%d vad_open=%.4f vad_close=%.4f\n",
+           g_continuous ? "continuous" : "gated", g_use_trb1,
+           (double)vcfg.min_open_rms, (double)vcfg.min_close_rms);
 
     if (init_sockets() != 0) return 1;
 
@@ -245,14 +249,13 @@ int main(int argc, char **argv) {
     err = Pa_OpenDefaultStream(&stream, 1, 0, paFloat32, SAMPLE_RATE,
                                FRAMES_PER_BUFFER, audio_callback, NULL);
     if (err != paNoError) { Pa_Terminate(); close(g_ctrl_sock); close(g_udp_sock); return 1; }
-    (void)Pa_StartStream(stream);
+    err = Pa_StartStream(stream);
+    if (err != paNoError) { Pa_CloseStream(stream); Pa_Terminate(); close(g_ctrl_sock); close(g_udp_sock); return 1; }
 
     uint8_t cmd_buf[4];
-    float drain[FRAMES_PER_BUFFER];
     while (!g_stop) {
         struct timespec ts = {0, 20000000L};
         nanosleep(&ts, NULL);
-        while (ring_pop(&g_ring, drain, FRAMES_PER_BUFFER) == FRAMES_PER_BUFFER) {}
         ssize_t n = recvfrom(g_ctrl_sock, cmd_buf, sizeof(cmd_buf), 0, NULL, NULL);
         if (n == 4) {
             uint32_t packed = ((uint32_t)cmd_buf[0] << 24) | ((uint32_t)cmd_buf[1] << 16) |
@@ -266,10 +269,11 @@ int main(int argc, char **argv) {
     Pa_Terminate();
     close(g_ctrl_sock);
     close(g_udp_sock);
-    printf("listener_v2 stop beats=%llu artnet=%llu pcm=%llu dropped=%llu\n",
+    printf("listener stop beats=%llu artnet=%llu pcm=%llu send_fail=%llu input_overflow=%llu\n",
            (unsigned long long)atomic_load(&g_beats),
            (unsigned long long)atomic_load(&g_artnet_pkts),
            (unsigned long long)atomic_load(&g_pcm_pkts),
-           (unsigned long long)atomic_load(&g_ring.dropped_samples));
+           (unsigned long long)atomic_load(&g_pcm_send_fail),
+           (unsigned long long)atomic_load(&g_input_overflow));
     return 0;
 }
