@@ -1,10 +1,10 @@
-# Music vs non-music - sama-sensor
+# Music vs non-music rule (live_sync)
 
-Rule v1, no training yet, measured from live_events.tsv:
+Hand-set rule in `src/live_sync.c`, not trained and not measured against labelled clips:
+
 - rms < 0.02 -> SILENCE_NOISE
-- sfm < 0.50 and crest < 20 -> MUSIC
-- else -> NON_MUSIC (speech, noise, mixed)
+- sfm < 0.20 and crest < 8 -> MUSIC
+- sfm > 0.55 or crest > 25 -> NON_MUSIC
+- otherwise -> MIXED
 
-Why: music has low spectral flatness (peaks) and stable crest. Speech/noise has higher flatness and spiky crest.
-Check: python3 tools/music_vs_other.py
-Next: collect labeled 10s clips MUSIC / NON_MUSIC / SILENCE_NOISE, then replace rule with C classifier using same features.
+`live_sys_c` has its own classifier. To count labels in an old log: `python3 tools/music_vs_other.py live_events.tsv`

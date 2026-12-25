@@ -12,3 +12,5 @@ trb1_capture
 live_sys_c
 captures/
 niyah_live_sync
+tests/test_udp
+tests/test_vad

@@ -1,6 +1,6 @@
-import csv, statistics
+import csv, statistics, sys
 from collections import Counter
-rows=list(csv.DictReader(open("/home/user/tarab_sensor/live_events.tsv"), delimiter="\t"))
+rows=list(csv.DictReader(open(sys.argv[1] if len(sys.argv) > 1 else "live_events.tsv"), delimiter="\t"))
 for r in rows: r["sfm"]=float(r["sfm"]); r["crest"]=float(r["crest"]); r["rms"]=float(r["rms"]); r["cent"]=float(r["cent"])
 def label(r):
     if r["rms"] < 0.02: return "SILENCE_NOISE"
